@@ -95,8 +95,10 @@ kbd{background:var(--panel2);border:1px solid var(--line);border-radius:3px;padd
     <option value="atom1">6. Single W atom, 200 Å underfocus (noise-free, 80 kV, 21.4 mrad)</option>
     <option value="atoms">7. Two W atoms: one at focus, one 20 nm below (noise-free, 80 kV, 21.4 mrad)</option>
     <option value="grains">8. Polycrystal + particle (separated disks)</option>
+    <option value="ws2tw">9. Twisted bilayer WS₂, 9.4° twist, 80 kV, 21.4 mrad, 20 nm underfocus (moiré)</option>
   </select>
   <button id="saveBtn" disabled>Save image…</button>
+  <button id="saveH5Btn" disabled title="Save the full 4D dataset with its calibration (aperture, mrad/px, step, kV, Δf…) as HDF5">Save dataset (HDF5)…</button>
   <span class="info" id="info">HDF5 / EMD / py4DSTEM, MATLAB .mat, TIFF stacks, EMPAD .raw, .npy. Drag a file anywhere.</span>
 </header>
 
@@ -284,7 +286,7 @@ async function setData(arr, ny, nx, ky, kx, name){
   autoDetector();
   S.probe={x:nx>>1, y:ny>>1}; S.rsRect=null;
   $("dpView").style.setProperty("--ar", kx/ky); $("imView").style.setProperty("--ar", nx/ny);
-  $("dpEmpty").style.display="none"; $("imEmpty").style.display="none"; $("saveBtn").disabled=false;
+  $("dpEmpty").style.display="none"; $("imEmpty").style.display="none"; $("saveBtn").disabled=false; $("saveH5Btn").disabled=false;
   const dt = arr.constructor.name.replace("Array","");
   $("info").textContent = `${name} — scan ${ny}×${nx} (rows×cols), pattern ${ky}×${kx}, ${dt}, ${(arr.byteLength/1048576).toFixed(0)} MB`;
   busy();
@@ -732,7 +734,12 @@ async function loadHDF5(f, mat=false){
   FS.writeFile(fname, new Uint8Array(await f.arrayBuffer()));
   const file=new h5.File(fname,"r"); const found=[], hints={};
   const norm=k=>String(k).toLowerCase().replace(/[^a-z0-9]/g,"");
+  const CAL={mradperpixel:1, scanstepa:1, beamenergykv:1, convergencesemianglemrad:1, defocusa:1, csmm:1, scanrotationdeg:1, scanflip:1,
+    rpixelsize:1, qpixelsize:1, qrrotationdegrees:1, qrflip:1};   // last row: py4DSTEM Calibration
+  const CALS={rpixelunits:1, qpixelunits:1};
   const note=(name,val,where)=>{ const k=norm(name), n=h5Nums(val).filter(x=>Number.isFinite(x));
+    if(CAL[k] && n.length===1 && !(k in (hints.cal||={}))) hints.cal[k]=typeof val==="number"? val : (val&&val.length===1? Number(val[0]) : n[0]);
+    if(CALS[k] && !(k in (hints.cal||={}))){ const t= typeof val==="string"? val : (val instanceof Uint8Array? new TextDecoder().decode(val) : String(val)); hints.cal[k]=t.replace(/\0+$/,"").trim(); }
     for(const [key,list] of Object.entries(H5HINT)) if(list.includes(k)){
       const pair=key.endsWith("Pair"); if(pair? n.length<2 : n.length!==1) continue;
       const vals=pair? n.slice(-2) : n; if(vals.some(x=>!Number.isInteger(x)||x<2)) continue;
@@ -762,7 +769,27 @@ async function loadHDF5(f, mat=false){
     if(L.patFirst){ busy("Reordering (patterns stored first)…"); await tick();   // [K][N] → [N][K]
       const K=L.K, N=L.N, out=new v.constructor(N*K); for(let k=0;k<K;k++){ const b=k*N; for(let p=0;p<N;p++) out[p*K+k]=v[b+p]; } v=out; }
     await setData(v, L.ny, L.nx, L.ky, L.kx, `${f.name}:${entry.path}`);
+    applyH5Cal(hints.cal);
   });
+}
+// Calibration saved by this app (or any file using the same attribute names) is put back into the Optics row.
+function applyH5Cal(cal){
+  if(!cal || !Object.keys(cal).length) return; cal={...cal};
+  // py4DSTEM Calibration → Optics fields, unless this app's own values are present
+  const kv=+(cal.beamenergykv ?? $("acKV").value)||0, V=kv*1e3, lam= kv? 12.2643/Math.sqrt(V*(1+0.97848e-6*V)) : 0;
+  if(cal.mradperpixel===undefined && cal.qpixelsize!==undefined){ const u=(cal.qpixelunits||"").toLowerCase();
+    if(u==="mrad") cal.mradperpixel=cal.qpixelsize; else if(/^(a|å)\^?-1$|1\/a/.test(u) && lam) cal.mradperpixel=cal.qpixelsize*lam*1e3; }
+  if(cal.scanstepa===undefined && cal.rpixelsize!==undefined){ const u=(cal.rpixelunits||"").toLowerCase();
+    if(u==="a"||u==="å") cal.scanstepa=cal.rpixelsize; else if(u==="nm") cal.scanstepa=cal.rpixelsize*10; }
+  if(cal.scanrotationdeg===undefined && cal.qrrotationdegrees!==undefined) cal.scanrotationdeg=cal.qrrotationdegrees;
+  if(cal.scanflip===undefined && cal.qrflip!==undefined) cal.scanflip=cal.qrflip;
+  for(const k of ["rpixelsize","qpixelsize","qrrotationdegrees","qrflip","rpixelunits","qpixelunits"]) delete cal[k];
+  if(!Object.keys(cal).length) return; const set=(id,v)=>{ if(v!==undefined && Number.isFinite(+v)) $(id).value=+(+v).toPrecision(6); };
+  set("tcMr",cal.mradperpixel); set("tcSt",cal.scanstepa); set("acKV",cal.beamenergykv); set("acAl",cal.convergencesemianglemrad);
+  set("tcDf",cal.defocusa); set("acCs",cal.csmm); set("tcRot",cal.scanrotationdeg); if(cal.scanflip!==undefined) $("tcFlip").checked=!!+cal.scanflip;
+  if(cal.mradperpixel || cal.scanstepa) S.calib={mradPerPx:+cal.mradperpixel||+$("tcMr").value, stepA:+cal.scanstepa||+$("tcSt").value};
+  $("info").textContent+=` · calibration read from file (${Object.keys(cal).length} values)`;
+  update(true,true);
 }
 // The data is split into a block of scan positions (N) and a block of pattern pixels (K) at some axis.
 // Patterns-last [N…][K…] is the usual C layout; patterns-first [K…][N…] needs a transpose.
@@ -1041,7 +1068,7 @@ async function rawDialog(f){
 // ---------------------------------------------------------------- synthetic demo
 $("demoSel").addEventListener("change",async()=>{
   const v=$("demoSel").value, label=$("demoSel").selectedOptions[0]?.textContent||"", num=(label.match(/^(\d+)\./)||[])[1]; $("demoSel").value="";
-  try{ if(v==="ws2") await demoWS2(21.4); else if(v==="ws2b") await demoWS2(11); else if(v==="ws2tc") await demoWS2(21.4,200); else if(v==="atoms") await demoAtoms(); else if(v==="atom1") await demoAtoms(true); else if(v==="wse2") await demoWSe2(); else if(v==="wse2df") await demoWSe2(500, 21.4); else if(v==="grains") await demoGrains(); if(num && S.data) $("info").textContent=`Demo ${num}: `+$("info").textContent; }catch(e){ showError(e); }
+  try{ if(v==="ws2") await demoWS2(21.4); else if(v==="ws2b") await demoWS2(11); else if(v==="ws2tc") await demoWS2(21.4,200); else if(v==="atoms") await demoAtoms(); else if(v==="atom1") await demoAtoms(true); else if(v==="wse2") await demoWSe2(); else if(v==="wse2df") await demoWSe2(500, 21.4); else if(v==="grains") await demoGrains(); else if(v==="ws2tw") await demoWS2(21.4,200,{twist:9.4, dz:6.2}); if(num && S.data) $("info").textContent=`Demo ${num}: `+$("info").textContent; }catch(e){ showError(e); }
 });
 async function demoGrains(){
   busy("Generating demo dataset…"); await tick();
@@ -1611,22 +1638,22 @@ function makeFFT(n){
   };
   return (re,im,inv)=>{ for(let r=0;r<n;r++) f1(re,im,r*n,1,inv); for(let c=0;c<n;c++) f1(re,im,c,n,inv); };
 }
-async function demoWS2(alphaMrad, dfA=0){
-  busy("Simulating WS₂ 4D-STEM data…"); await tick();
+async function demoWS2(alphaMrad, dfA=0, bi=null){   // bi = {twist (deg), dz (Å)} for a twisted bilayer
+  busy(`Simulating ${bi?"twisted bilayer ":""}WS₂ 4D-STEM data…`); await tick();
   // Instrument: 80 kV. Patterns are 64×64 at 1.63 mrad/px (±52 mrad), scan step 0.4 Å. Internally the specimen and probe are
   // computed on a 2× finer grid (0.2 Å, 128×128 = the same 25.6 Å window) and each pattern is cropped to its central 64×64,
   // so atoms can be sharp without aliasing; scattering beyond ±52 mrad simply misses the detector.
-  const N=64, OS=2, Ns=N*OS, dx=0.4, dxs=dx/OS, nS=64, lam=0.04176, alpha=alphaMrad*1e-3, defocus=dfA, dose=5e5;
-  const G=nS*OS+Ns, phi=new Float32Array(G*G);
-  // 1H-WS2: a = 3.18 Å; W at origin, S2 column at (a1+a2)/3. Lattice rotated 12°.
-  const a=3.18, th=12*Math.PI/180, rot=(x,y)=>[x*Math.cos(th)-y*Math.sin(th), x*Math.sin(th)+y*Math.cos(th)];
-  const a1=rot(a,0), a2=rot(a/2,a*Math.sqrt(3)/2), o=G*dxs/2;
+  const N=64, OS=2, Ns=N*OS, dx=0.4, dxs=dx/OS, nS=bi?96:64, lam=0.04176, alpha=alphaMrad*1e-3, defocus=dfA, dose=5e5;
+  const G=nS*OS+Ns, o=G*dxs/2;
   const sig=0.25, SC=(0.35/sig)**2, PW=0.50*SC, PS=0.18*SC;   // Gaussian atoms; integrated phase kept at the earlier values (peak W ≈ 0.98 rad)
-  const defects={"W:1,-2":0, "S:-2,1":1, "S:2,1":0, "S:0,3":1}; // value = number of S atoms remaining (W:0 = vacancy)
+  // 1H-WS2: a = 3.18 Å; W at origin, S2 column at (a1+a2)/3. Lattice rotated by thDeg about the window centre.
+  const layer=(thDeg, defects)=>{ const phi=new Float32Array(G*G);
+  const a=3.18, th=thDeg*Math.PI/180, rot=(x,y)=>[x*Math.cos(th)-y*Math.sin(th), x*Math.sin(th)+y*Math.cos(th)];
+  const a1=rot(a,0), a2=rot(a/2,a*Math.sqrt(3)/2), M=Math.ceil(G*dxs/a)+2;
   const addG=(x,y,amp)=>{ const cx=x/dxs, cy=y/dxs, R=Math.ceil(3.5*sig/dxs);
     for(let iy=Math.max(0,Math.floor(cy)-R); iy<=Math.min(G-1,Math.ceil(cy)+R); iy++) for(let ix=Math.max(0,Math.floor(cx)-R); ix<=Math.min(G-1,Math.ceil(cx)+R); ix++)
       phi[iy*G+ix]+=amp*Math.exp(-(((ix-cx)**2+(iy-cy)**2)*dxs*dxs)/(2*sig*sig)); };
-  for(let i=-14;i<=14;i++) for(let j=-14;j<=14;j++){
+  for(let i=-M;i<=M;i++) for(let j=-M;j<=M;j++){
     const wx=o+i*a1[0]+j*a2[0], wy=o+i*a1[1]+j*a2[1];
     if(wx<-2||wy<-2||wx>G*dxs+2||wy>G*dxs+2) continue;
     const kW="W:"+i+","+j, kS="S:"+i+","+j;
@@ -1636,6 +1663,9 @@ async function demoWS2(alphaMrad, dfA=0){
   }
   const tre=new Float32Array(G*G), tim=new Float32Array(G*G);
   for(let i=0;i<G*G;i++){ tre[i]=Math.cos(phi[i]); tim[i]=Math.sin(phi[i]); }
+  return [tre,tim]; };
+  const defects={"W:1,-2":0, "S:-2,1":1, "S:2,1":0, "S:0,3":1}; // value = number of S atoms remaining (W:0 = vacancy)
+  const [tre,tim]=layer(12, defects), L2 = bi ? layer(12+bi.twist, {}) : null;
   // probe: aperture in k-space (soft 1-px edge), defocus phase, inverse FFT, centred in window
   const fft=makeFFT2(Ns), pr=new Float64Array(Ns*Ns), pi=new Float64Array(Ns*Ns), dk=1/(Ns*dxs), kmax=alpha/lam;
   for(let iy=0;iy<Ns;iy++) for(let ix=0;ix<Ns;ix++){
@@ -1648,16 +1678,25 @@ async function demoWS2(alphaMrad, dfA=0){
   let seed=11; const rnd=()=>{ seed=(seed*1664525+1013904223)>>>0; return (seed+0.5)/4294967296; };
   const poisson=l=>{ if(l>30) return Math.max(0,Math.round(l+Math.sqrt(l)*Math.sqrt(-2*Math.log(rnd()))*Math.cos(2*Math.PI*rnd()))); const L=Math.exp(-l); let k=0,p=1; do{ k++; p*=rnd(); }while(p>L); return k-1; };
   const K=N*N, Ks=Ns*Ns, data=new Float32Array(nS*nS*K), er=new Float64Array(Ks), ei=new Float64Array(Ks), h=N/2;
+  // Fresnel propagator over the interlayer gap, exp(−iπλΔz k²), band-limited to 2/3 of Nyquist against wrap-around
+  let Pr=null, Pi=null; if(bi){ Pr=new Float64Array(Ks); Pi=new Float64Array(Ks); const kb=(2/3)/(2*dxs);
+    for(let iy=0;iy<Ns;iy++) for(let ix=0;ix<Ns;ix++){ const fx=(ix<Ns/2?ix:ix-Ns)*dk, fy=(iy<Ns/2?iy:iy-Ns)*dk, k2=fx*fx+fy*fy;
+      if(k2<=kb*kb){ const ph=-Math.PI*lam*bi.dz*k2; Pr[iy*Ns+ix]=Math.cos(ph)/Ks; Pi[iy*Ns+ix]=Math.sin(ph)/Ks; } } }
   for(let sy=0;sy<nS;sy++){
     for(let sx=0;sx<nS;sx++){
       for(let y=0;y<Ns;y++){ const gb=(sy*OS+y)*G+sx*OS, wb=y*Ns; for(let x=0;x<Ns;x++){ const g=gb+x, w=wb+x; er[w]=pr[w]*tre[g]-pi[w]*tim[g]; ei[w]=pr[w]*tim[g]+pi[w]*tre[g]; } }
       fft(er,ei,false);
+      if(bi){ // propagate to the second layer, transmit, back to the far field
+        for(let q=0;q<Ks;q++){ const r=er[q]*Pr[q]-ei[q]*Pi[q], m=er[q]*Pi[q]+ei[q]*Pr[q]; er[q]=r; ei[q]=m; }
+        fft(er,ei,true); const [t2r,t2i]=L2;
+        for(let y=0;y<Ns;y++){ const gb=(sy*OS+y)*G+sx*OS, wb=y*Ns; for(let x=0;x<Ns;x++){ const g=gb+x, w=wb+x, r=er[w]*t2r[g]-ei[w]*t2i[g]; ei[w]=er[w]*t2i[g]+ei[w]*t2r[g]; er[w]=r; } }
+        fft(er,ei,false); }
       const b=(sy*nS+sx)*K;
       for(let y=0;y<N;y++){ const ry=((y-h+Ns)%Ns)*Ns; for(let x=0;x<N;x++){ const s=ry+((x-h+Ns)%Ns), I=(er[s]*er[s]+ei[s]*ei[s])/Ks*dose; data[b+y*N+x]=poisson(I); } }
     }
-    if((sy&3)===3){ busy(`Simulating WS₂ 4D-STEM data… ${Math.round(100*(sy+1)/nS)}%`); await tick(); }
+    if((sy&3)===3){ busy(`Simulating ${bi?"twisted bilayer ":""}WS₂ 4D-STEM data… ${Math.round(100*(sy+1)/nS)}%`); await tick(); }
   }
-  await setData(data,nS,nS,N,N,`WS2 monolayer sim (80 kV, ${alphaMrad} mrad, ${dfA?dfA/10+" nm underfocus, ":""}0.4 A step, 5e5 e per pattern, W and S vacancies)`);
+  await setData(data,nS,nS,N,N,`WS2 ${bi?`twisted bilayer (${bi.twist} deg twist, ${bi.dz} A interlayer gap)`:"monolayer"} sim (80 kV, ${alphaMrad} mrad, ${dfA?dfA/10+" nm underfocus, ":""}0.4 A step, 5e5 e per pattern, W and S vacancies${bi?" in the top layer":""})`);
   S.calib={mradPerPx:+(dk*lam*1000).toFixed(4), stepA:dx}; $("tcMr").value=S.calib.mradPerPx; $("tcSt").value=dx; $("tcDf").value=0; $("tcRot").value=0; $("tcFlip").checked=false; $("acKV").value=80; $("acCs").value=0; $("acAl").value=alphaMrad;
   if(dfA){ $("signal").value="tcbf"; $("signal").dispatchEvent(new Event("change")); $("tcInfo").textContent="Δf set to 0: press Fit, or type 200"; return; }
   // default: annulus over the disk-overlap region (beyond the BF disk edge out to the first-order disks)
@@ -1943,6 +1982,155 @@ function openPtSave(){
   };
 }
 $("ptSave").addEventListener("click",openPtSave);
+// ---------------------------------------------------------------- HDF5 writer (no library needed)
+// Writes a small, standard HDF5 file: superblock v2, version-2 object headers, compact ("new-style") groups,
+// contiguous datasets, attributes, and a global heap for variable-length strings (as h5py writes Python str).
+// Readable by h5py, MATLAB h5read, HDF5 1.10+ and this app.
+const H5W=(()=>{
+  const UNDEF=0xFFFFFFFFFFFFFFFFn, enc=s=>new TextEncoder().encode(s);
+  function lookup3(k){   // Bob Jenkins' hashlittle, initval 0 (HDF5 metadata checksum)
+    let a,b,c; a=b=c=(0xdeadbeef+k.length)>>>0; let i=0, len=k.length;
+    const rot=(x,n)=>((x<<n)|(x>>>(32-n)))>>>0;
+    const mix=()=>{ a=(a-c)>>>0; a=(a^rot(c,4))>>>0; c=(c+b)>>>0; b=(b-a)>>>0; b=(b^rot(a,6))>>>0; a=(a+c)>>>0; c=(c-b)>>>0; c=(c^rot(b,8))>>>0; b=(b+a)>>>0;
+      a=(a-c)>>>0; a=(a^rot(c,16))>>>0; c=(c+b)>>>0; b=(b-a)>>>0; b=(b^rot(a,19))>>>0; a=(a+c)>>>0; c=(c-b)>>>0; c=(c^rot(b,4))>>>0; b=(b+a)>>>0; };
+    const fin=()=>{ c=(c^b)>>>0; c=(c-rot(b,14))>>>0; a=(a^c)>>>0; a=(a-rot(c,11))>>>0; b=(b^a)>>>0; b=(b-rot(a,25))>>>0; c=(c^b)>>>0; c=(c-rot(b,16))>>>0;
+      a=(a^c)>>>0; a=(a-rot(c,4))>>>0; b=(b^a)>>>0; b=(b-rot(a,14))>>>0; c=(c^b)>>>0; c=(c-rot(b,24))>>>0; };
+    while(len>12){ a=(a+(k[i]|k[i+1]<<8|k[i+2]<<16|k[i+3]<<24))>>>0; b=(b+(k[i+4]|k[i+5]<<8|k[i+6]<<16|k[i+7]<<24))>>>0; c=(c+(k[i+8]|k[i+9]<<8|k[i+10]<<16|k[i+11]<<24))>>>0; mix(); len-=12; i+=12; }
+    if(len===0) return c;
+    switch(len){ case 12: c=(c+(k[i+11]<<24))>>>0; case 11: c=(c+(k[i+10]<<16))>>>0; case 10: c=(c+(k[i+9]<<8))>>>0; case 9: c=(c+k[i+8])>>>0;
+      case 8: b=(b+(k[i+7]<<24))>>>0; case 7: b=(b+(k[i+6]<<16))>>>0; case 6: b=(b+(k[i+5]<<8))>>>0; case 5: b=(b+k[i+4])>>>0;
+      case 4: a=(a+(k[i+3]<<24))>>>0; case 3: a=(a+(k[i+2]<<16))>>>0; case 2: a=(a+(k[i+1]<<8))>>>0; case 1: a=(a+k[i])>>>0; }
+    fin(); return c;
+  }
+  class Buf{ constructor(){ this.a=[]; } u8(v){ this.a.push(v&255); return this; } u16(v){ return this.u8(v).u8(v>>8); } u32(v){ return this.u16(v&0xffff).u16(v>>>16); }
+    u64(v){ v=BigInt.asUintN(64,BigInt(v)); for(let i=0;i<8;i++){ this.u8(Number(v&255n)); v>>=8n; } return this; }
+    bytes(b){ for(const x of b) this.a.push(x); return this; } get length(){ return this.a.length; } out(){ return Uint8Array.from(this.a); } }
+  // datatype message bodies. kind: "f4","f8","i1","u1","i2","u2","i4","u4","i8","u8", {str:n} (fixed, null-padded) or "vstr" (variable-length UTF-8)
+  function dtype(kind){
+    const b=new Buf();
+    if(kind==="vstr"){ b.u8(0x19).u8(0x01).u8(0x01).u8(0).u32(16).bytes(dtype("u1")); return b.out(); }   // VL string, null-term, UTF-8; base = uchar
+    if(kind.str!==undefined){ b.u8(0x13).u8(0x01).u8(0).u8(0).u32(kind.str); return b.out(); }
+    const sz=+kind[1];
+    if(kind[0]==="f"){ b.u8(0x11).u8(0x20).u8(sz===4?31:63).u8(0).u32(sz).u16(0).u16(8*sz);
+      if(sz===4) b.u8(23).u8(8).u8(0).u8(23).u32(127); else b.u8(52).u8(11).u8(0).u8(52).u32(1023); return b.out(); }
+    b.u8(0x10).u8(kind[0]==="i"?0x08:0).u8(0).u8(0).u32(sz).u16(0).u16(8*sz); return b.out();
+  }
+  function dspace(shape){ const b=new Buf(); b.u8(2).u8(shape.length).u8(0).u8(shape.length?1:0); for(const d of shape) b.u64(d); return b.out(); }
+  function kindOf(arr){ const m={Float32Array:"f4",Float64Array:"f8",Int8Array:"i1",Uint8Array:"u1",Uint8ClampedArray:"u1",Int16Array:"i2",Uint16Array:"u2",Int32Array:"i4",Uint32Array:"u4",BigInt64Array:"i8",BigUint64Array:"u8"}[arr.constructor.name]; if(!m) throw new Error("Unsupported array type "+arr.constructor.name); return m; }
+  // Attribute values: JS string → variable-length UTF-8 (h5py reads it as str); {bytes:"..."} → fixed-length (h5py: bytes);
+  // integer → int64; other number → float64; boolean → int64 0/1; arrays → 1D int64/float64; typed arrays as they are.
+  function attrVal(v, heap){
+    if(typeof v==="string"){ const e=enc(v), id=heap.add(e); return {dt:dtype("vstr"), ds:dspace([]), data:(A)=>{ const b=new Buf(); b.u32(e.length).u64(A.gcol).u32(id); return b.out(); }}; }
+    if(v && v.bytes!==undefined){ const e=enc(v.bytes), n=Math.max(1,e.length), d=new Uint8Array(n); d.set(e); return {dt:dtype({str:n}), ds:dspace([]), data:d}; }
+    if(typeof v==="boolean") v=v?1:0;
+    if(typeof v==="number"){ const isInt=Number.isInteger(v)&&Math.abs(v)<2**53; const a=isInt? new BigInt64Array([BigInt(v)]) : new Float64Array([v]); return {dt:dtype(isInt?"i8":"f8"), ds:dspace([]), data:new Uint8Array(a.buffer)}; }
+    if(Array.isArray(v)||ArrayBuffer.isView(v)){ const allInt=Array.from(v).every(x=>Number.isInteger(x)); const a= ArrayBuffer.isView(v)? v : allInt? BigInt64Array.from(v.map(BigInt)) : Float64Array.from(v);
+      return {dt:dtype(kindOf(a)), ds:dspace([a.length]), data:new Uint8Array(a.buffer,a.byteOffset,a.byteLength)}; }
+    throw new Error("Unsupported attribute value");
+  }
+  function attrMsg(name,v,heap,A){ const {dt,ds,data}=attrVal(v,heap), d= typeof data==="function"? data(A) : data, nm=enc(name), b=new Buf();
+    b.u8(3).u8(0).u16(nm.length+1).u16(dt.length).u16(ds.length).u8(0).bytes(nm).u8(0).bytes(dt).bytes(ds).bytes(d); return b.out(); }
+  function ohdr(messages){
+    const body=new Buf(); for(const [t,m] of messages) body.u8(t).u16(m.length).u8(0).bytes(m);
+    const b=new Buf(); b.bytes(enc("OHDR")).u8(2).u8(2).u32(body.length).bytes(body.out()); const o=b.out();
+    const full=new Uint8Array(o.length+4); full.set(o); new DataView(full.buffer).setUint32(o.length, lookup3(o), true); return full;
+  }
+  // tree node: group {attrs:{}, children:{name: node}} or dataset {data: TypedArray, shape:[...], dt?: kind, attrs:{}}
+  function build(tree){
+    const objs=[]; const visit=(node)=>{ const o={node}; objs.push(o); if(!node.data) for(const k of Object.keys(node.children||{})) o[k]=visit(node.children[k]); return o; }; const root=visit(tree);
+    const heap={objs:[], map:new Map(), add(e){ const key=Array.from(e).join(","); if(!this.map.has(key)){ this.objs.push(e); this.map.set(key,this.objs.length); } return this.map.get(key); }};
+    const hdr=(o, A)=>{ const n=o.node, m=[];
+      if(n.data){ m.push([0x01, dspace(n.shape)], [0x03, dtype(n.dt||kindOf(n.data))], [0x05, Uint8Array.from([3, 0x05])]);
+        const L=new Buf(); L.u8(3).u8(1).u64(A.data(o)).u64(n.data.byteLength); m.push([0x08, L.out()]); }
+      else { const li=new Buf(); li.u8(0).u8(0).u64(UNDEF).u64(UNDEF); m.push([0x02, li.out()], [0x0A, Uint8Array.from([0,0])]);
+        for(const k of Object.keys(n.children||{})){ const nm=enc(k), l=new Buf(); l.u8(1).u8(0).u8(nm.length).bytes(nm).u64(A.obj(o[k])); m.push([0x06, l.out()]); } }
+      for(const [k,v] of Object.entries(n.attrs||{})) if(v!==undefined && v!==null) m.push([0x0C, attrMsg(k,v,heap,A)]);
+      return ohdr(m); };
+    const Z={obj:()=>0, data:()=>0, gcol:0};
+    let p=48; for(const o of objs){ o.addr=p; o.size=hdr(o,Z).length; p+=o.size; }
+    // global heap collection for variable-length strings (at least 4 kB, as the library expects)
+    p=Math.ceil(p/8)*8; const gcolAddr=p; let gcol=null;
+    if(heap.objs.length){ const g=new Buf(); g.bytes(enc("GCOL")).u8(1).u8(0).u8(0).u8(0).u64(0);
+      heap.objs.forEach((e,i)=>{ g.u16(i+1).u16(1).u32(0).u64(e.length).bytes(e); while(g.length%8) g.u8(0); });
+      const used=g.length, total=Math.max(4096, Math.ceil((used+16)/8)*8); g.u16(0).u16(0).u32(0).u64(total-used); while(g.length<total) g.u8(0);
+      gcol=g.out(); new DataView(gcol.buffer).setBigUint64(8, BigInt(total), true); p+=total; }
+    p=Math.ceil(p/8)*8; const parts=[];
+    for(const o of objs) if(o.node.data){ o.daddr=p; p+=o.node.data.byteLength; p=Math.ceil(p/8)*8; }
+    const eof=p, A={obj:x=>x.addr, data:x=>x.daddr, gcol:gcolAddr};
+    const sb=new Buf(); sb.bytes([0x89,0x48,0x44,0x46,0x0d,0x0a,0x1a,0x0a]).u8(2).u8(8).u8(8).u8(0).u64(0).u64(UNDEF).u64(eof).u64(root.addr);
+    const sbo=sb.out(), sbf=new Uint8Array(48); sbf.set(sbo); new DataView(sbf.buffer).setUint32(44, lookup3(sbo), true); parts.push(sbf);
+    let q=48; for(const o of objs){ const h=hdr(o,A); if(h.length!==o.size) throw new Error("HDF5 writer: header size changed"); parts.push(h); q+=h.length; }
+    if(gcol){ if(gcolAddr>q){ parts.push(new Uint8Array(gcolAddr-q)); q=gcolAddr; } parts.push(gcol); q+=gcol.length; }
+    for(const o of objs) if(o.node.data){ if(o.daddr>q){ parts.push(new Uint8Array(o.daddr-q)); q=o.daddr; } parts.push(new Uint8Array(o.node.data.buffer,o.node.data.byteOffset,o.node.data.byteLength)); q+=o.node.data.byteLength; }
+    if(eof>q) parts.push(new Uint8Array(eof-q));
+    return new Blob(parts,{type:"application/x-hdf5"});
+  }
+  return {build, lookup3};
+})();
+
+// Save the loaded 4D dataset as HDF5 in the py4DSTEM / emdfile (EMD 1.0) layout that py4DSTEM.save() writes and
+// py4DSTEM.read() and py4D-browser open natively:
+//   /                                  emd_group_type='file', version_major=1, version_minor=0, UUID, authoring_program
+//   /datacube_root                     emd_group_type='root', python_class='Root'
+//     metadatabundle/calibration       python_class='Calibration': R/Q pixel size + units, QR rotation/flip, origin, α
+//     metadatabundle/acquisition       everything else from the Optics row (kV, λ, Δf, Cs, …)
+//     datacube                         emd_group_type='array', python_class='DataCube'
+//       data                           [Rx, Ry, Qx, Qy] = [scan row, scan col, k row, k col], original dtype
+//       dim0 … dim3                    linear axis vectors (first two values), with name + units
+function dsMetadata(){
+  const kv=+$("acKV").value||0, V=kv*1e3, lam= kv? 12.2643/Math.sqrt(V*(1+0.97848e-6*V)) : undefined;
+  const mr=+$("tcMr").value, st=+$("tcSt").value, al=+$("acAl").value, calK=$("acAl").value!=="" || (S.calib&&S.calib.mradPerPx) || mr!==1, calR=st!==1 || (S.calib&&S.calib.stepA);
+  const m={ source:S.name, scan_shape:[S.ny,S.nx], detector_shape:[S.ky,S.kx],
+    beam_energy_kV:kv||undefined, wavelength_A:lam, convergence_semiangle_mrad: $("acAl").value!==""? al : undefined,
+    mrad_per_pixel: calK? mr : undefined, k_pixel_size_A_inv: calK&&lam? mr*1e-3/lam : undefined,
+    scan_step_A: calR? st : undefined, defocus_A:+$("tcDf").value||0, defocus_convention:"Kirkland: positive = underfocus", Cs_mm:+$("acCs").value||0,
+    scan_rotation_deg:+$("tcRot").value||0, scan_flip: $("tcFlip").checked?1:0,
+    bf_center_px: S.bf? [+S.bf.cy.toFixed(3), +S.bf.cx.toFixed(3)] : undefined, bf_radius_px: S.bf? +S.bf.r.toFixed(3) : undefined,
+    axes:"data[scan_row, scan_col, k_row, k_col] = py4DSTEM [Rx, Ry, Qx, Qy]" };
+  return {m, calK, calR, lam};
+}
+// emdfile Metadata group: one small dataset per item, tagged with a 'type' attribute (bytes), as emdfile writes them
+function emdMetadata(name, pyClass, items){
+  const ch={};
+  for(const [k,v] of Object.entries(items)){ if(v===undefined||v===null) continue;
+    if(typeof v==="string"){ const e=new TextEncoder().encode(v), d=new Uint8Array(Math.max(1,e.length)); d.set(e); ch[k]={data:d, shape:[], dt:{str:d.length}, attrs:{type:{bytes:"string"}}}; }
+    else if(typeof v==="boolean") ch[k]={data:new BigInt64Array([BigInt(v?1:0)]), shape:[], attrs:{type:{bytes:"number"}}};
+    else if(typeof v==="number") ch[k]={data:Number.isInteger(v)? new BigInt64Array([BigInt(v)]) : new Float64Array([v]), shape:[], attrs:{type:{bytes:"number"}}};
+    else if(Array.isArray(v)){ const a=v.every(Number.isInteger)? BigInt64Array.from(v.map(BigInt)) : Float64Array.from(v); ch[k]={data:a, shape:[a.length], attrs:{type:{bytes:"tuple"}}}; }
+  }
+  return {attrs:{emd_group_type:"metadata", python_class:pyClass}, children:ch, _name:name};
+}
+function buildDatasetH5(){
+  const {m, calK, calR, lam}=dsMetadata(), n=S.ny*S.nx*S.ky*S.kx, data=S.data.length===n? S.data : S.data.subarray(0,n);
+  const st=+$("tcSt").value||1, mr=+$("tcMr").value||1, rot=+$("tcRot").value||0;
+  // py4DSTEM prefers reciprocal-space pixels in Å⁻¹; fall back to mrad without a beam energy, or pixels if uncalibrated
+  const Q= calK? (lam? [mr*1e-3/lam, "A^-1"] : [mr, "mrad"]) : [1, "pixels"], R= calR? [st, "A"] : [1, "pixels"];
+  const cal={ Q_pixel_size:Q[0], R_pixel_size:R[0], Q_pixel_units:Q[1], R_pixel_units:R[1],
+    QR_flip:$("tcFlip").checked, QR_rotation_degrees:rot, QR_rotation:rot*Math.PI/180,
+    qx0_mean: S.bf? S.bf.cy : undefined, qy0_mean: S.bf? S.bf.cx : undefined,
+    probe_semiangle: S.bf? S.bf.r : undefined, convergence_semiangle_pixels: S.bf? S.bf.r : undefined, convergence_semiangle_mrad: m.convergence_semiangle_mrad };
+  const uuid=(crypto.randomUUID? crypto.randomUUID() : String(Date.now()));
+  const dim=(i,name,step,units)=>({data:new Float64Array([0,step]), shape:[2], attrs:{name, units}});
+  const tree={attrs:{emd_group_type:"file", version_major:1, version_minor:0, UUID:uuid, authoring_program:"4D-STEM Browser (https://david-a-muller.github.io/4D-STEM-browser/)", authoring_user:"", created:new Date().toISOString()},
+    children:{ datacube_root:{attrs:{emd_group_type:"root", python_class:"Root"}, children:{
+      metadatabundle:{attrs:{emd_group_type:"metadatabundle"}, children:{ calibration:emdMetadata("calibration","Calibration",cal), acquisition:emdMetadata("acquisition","Metadata",m) }},
+      datacube:{attrs:{emd_group_type:"array", python_class:"DataCube"}, children:{
+        data:{data, shape:[S.ny,S.nx,S.ky,S.kx], attrs:{units:"pixel intensity"}},
+        dim0:dim(0,"Rx",R[0],R[1]), dim1:dim(1,"Ry",R[0],R[1]), dim2:dim(2,"Qx",Q[0],Q[1]), dim3:dim(3,"Qy",Q[0],Q[1]) }} }}}};
+  return H5W.build(tree);
+}
+async function saveDatasetH5(){
+  if(!S.data) return;
+  const {calK, calR}=dsMetadata(), n=S.ny*S.nx*S.ky*S.kx, MB=(S.data.BYTES_PER_ELEMENT*n/1048576).toFixed(0);
+  modal(`<h3>Save dataset as HDF5 (py4DSTEM format)</h3>
+    <div class="hint">Saves the full ${S.ny} × ${S.nx} × ${S.ky} × ${S.kx} dataset (${S.data.constructor.name.replace("Array","")}, ${MB} MB) in the EMD 1.0 / emdfile layout written by <code>py4DSTEM.save()</code>, so it opens directly in py4D-browser and <code>py4DSTEM.read()</code>, with its calibration: scan step (R pixel size), detector pixel size (Q, in Å⁻¹), rotation, flip, BF-disk origin and aperture α. Beam energy, Δf, Cs and the rest of the Optics row are stored as extra metadata and restored when you open the file here.</div>
+    ${!calK||!calR?`<div class="hint err">${[!calK&&"Detector calibration (Aperture α or mrad/px)", !calR&&"scan step"].filter(Boolean).join(" and ")} not set; ${!calK&&!calR?"those axes":"that axis"} will be in pixels.</div>`:""}
+    <div class="hint">Python: <code>dc = py4DSTEM.read(f)</code>, or with h5py <code>f["datacube_root/datacube/data"][()]</code>.</div>
+    <div class="actions"><button onclick="closeModal()">Cancel</button><button class="primary" id="h5Go">Save .h5</button></div>`);
+  $("h5Go").onclick=async()=>{ closeModal(); try{ busy("Writing HDF5…"); await tick(); const blob=buildDatasetH5(); busy(); await deliver(blob, `${stem()}_4dstem.h5`); }catch(e){ busy(); showError(e); } };
+}
+$("saveH5Btn").addEventListener("click",saveDatasetH5);
+
 </script>
 </body>
 </html>

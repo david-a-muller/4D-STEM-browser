@@ -50,6 +50,19 @@ ACBF here uses the weak-phase-object approximation and corrects only defocus and
 - A **power spectrum** inset for the virtual image. Hovering over it reads out the spatial frequency and d-spacing.
 - **Save** as PNG, as PDF with a caption recording the detector and imaging settings, or as CSV holding the raw values.
 - **Copy detector as NumPy code** reproduces the current virtual image in Python.
+- **Save dataset (HDF5)…** writes the whole loaded 4D dataset, in its original data type, with its calibration. It uses the EMD 1.0 / emdfile layout that `py4DSTEM.save()` writes, so the file opens directly in [py4D-browser](https://github.com/py4dstem/py4D-browser) and with `py4DSTEM.read()`. The file is written directly in the browser, with no extra library or internet connection. This app restores the Optics settings when it reopens the file.
+  - `/datacube_root/datacube/data`: the data, indexed [Rx, Ry, Qx, Qy] = [scan row, scan col, k row, k col]. `dim0`–`dim3` hold the axis vectors.
+  - `/datacube_root/metadatabundle/calibration` (a py4DSTEM `Calibration`):
+    - `R_pixel_size` (scan step, Å);
+    - `Q_pixel_size` (Å⁻¹, or mrad without a beam energy);
+    - `QR_rotation_degrees`, `QR_flip`;
+    - `qx0_mean`/`qy0_mean` (BF-disk centre);
+    - `convergence_semiangle_mrad`.
+  - `/datacube_root/metadatabundle/acquisition`: the rest of the Optics row:
+    - beam energy, wavelength, mrad/px, Δf (Kirkland convention: positive = underfocus), Cs;
+    - BF-disk radius, scan and detector shape, and the source name.
+
+  In Python: `dc = py4DSTEM.read(name)`, or with h5py `f["datacube_root/datacube/data"][()]`. When you open py4DSTEM files from other sources, the app also reads their `R_pixel_size`/`Q_pixel_size` (Å, nm, Å⁻¹ or mrad), rotation and flip.
 
 ## Supported file formats
 
@@ -77,6 +90,7 @@ Each demo is numbered in the menu, and the number is shown in the header once it
 6. **Single W atom**, noise-free, with the probe 200 Å underfocus. Try tcBF, ACBF and the Δf fit.
 7. **Two single W atoms**, noise-free: one in the focal plane and one 20 nm below it. This shows depth sectioning with tcBF and ACBF.
 8. **Polycrystal**: two grains rotated 30° in plane, a vacuum hole, and an amorphous inclusion with an electrostatic field around it.
+9. **Twisted bilayer WS₂**: two WS₂ layers twisted by 9.4° about a common W column, 6.2 Å apart. It uses the conditions of demo 3: 80 kV, 21.4 mrad, 20 nm underfocus, 0.4 Å step, 5×10⁵ e per pattern. The scan is 96 × 96 (38.4 Å), so it covers about two moiré periods (≈19 Å). It is computed by multislice: transmit through the top layer, Fresnel-propagate 6.2 Å, transmit through the bottom layer. The vacancies are in the top layer only. Type Δf = 200 or use Refine Δf, then view it in tcBF or ACBF.
 
 The WS₂, WSe₂ and single-atom data sets are wave-optical simulations: probe × phase-object transmission, with Fresnel propagation between slices where there are two. Each is computed on a grid twice as fine as the detector sampling (0.2 Å) and then cropped to the detector, so the atoms can be sharp (Gaussian σ = 0.25 Å) without aliasing. That leaves real information beyond the bright-field limit for ptychography to recover. They are teaching examples, not quantitative simulations: no thermal diffuse scattering, no tabulated atomic potentials, no partial coherence.
 
