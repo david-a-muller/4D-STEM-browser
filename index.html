@@ -130,7 +130,7 @@ kbd{background:var(--panel2);border:1px solid var(--line);border-radius:3px;padd
         <span class="pair tconly"><span>upsample</span><select id="tcUp" title="tcBF output grid relative to the scan; the result is always band-limited to 2α/λ"><option>1</option><option selected>2</option><option>4</option></select></span>
         <button class="tconly" id="tcFit" title="Cross-correlate the bright-field pixel images and solve for defocus and rotation">Fit Δf &amp; rotation</button>
         <button class="tconly" id="acRef" title="Find the defocus that makes the ACBF reconstruction sharpest (it corrects the full CTF, so unlike the shift fit it is not biased by crystal periodicity), and use it for tcBF and ACBF. Needs Aperture α, step and beam energy">Refine Δf</button>
-        <button class="tconly" id="acRefSt" title="Find the scan step that makes the ACBF reconstruction sharpest, for when the step calibration is uncertain. Searches 0.6–1.6× the current step, then re-refines Δf at the new step. Needs a non-zero Δf, Aperture α and beam energy">Refine step</button>
+        <button class="tconly" id="acRefSt" title="Find the scan step that makes the ACBF reconstruction sharpest, for when the step calibration is uncertain. Searches 0.6–1.6× the current step with Δf held fixed. Needs a non-zero Δf, Aperture α and beam energy">Refine step</button>
         <span class="readout" id="tcInfo"></span>
       </div>
       <label class="k acrow" hidden>ACBF</label>
@@ -1283,19 +1283,15 @@ async function refineACBF(){
   if(!S.data) return; const st=+$("tcSt").value||1, r=await refineDf(st); busy();
   $("tcDf").value=+r.x.toFixed(1); acNoteSet(`refined Δf = ${r.x.toFixed(1)} Å${r.edge?" (at edge of search: press again)":""}`); update(true,false);
 }
-// Scan step: searched on a log scale (×0.6 … ×1.6), then Δf is re-refined at the new step and the step polished once more,
-// because a wrong step makes the best-contrast Δf shift too.
+// Scan step only (Δf is held fixed): coarse log-scale search over ×0.6 … ×1.6, golden-section on the best bracket,
+// then a narrow polish (×0.93 … ×1.07) around the result.
 async function refineStep(){
-  if(!S.data) return; const st0=+$("tcSt").value||1, df=()=>+$("tcDf").value||0;
-  if(!(df()!==0 || (+$("acCs").value||0)!==0)) throw new Error("Refine step needs a non-zero Δf (or Cs): in focus, the bright-field images do not depend on the step. Set or refine Δf first.");
-  const r1=await maximise1D(st=>acbfScore(df(), st), Math.log(0.6), Math.log(1.6), 11, 4, "Refining step", u=>st0*Math.exp(u));
-  const r2=await refineDf(r1.x); let st=r1.x, d=r2.x;
-  for(let round=0; round<2; round++){   // alternate narrow Δf and step searches: the two are correlated (the shifts depend on Δf/step)
-    const sp=Math.max(30, 0.2*Math.abs(d));
-    d=(await maximise1D(x=>acbfScore(x, st), d-sp, d+sp, 7, 4, `Polishing Δf (${round+1}/2)`)).x;
-    st=(await maximise1D(x=>acbfScore(d, x), Math.log(st*0.93), Math.log(st*1.07), 5, 4, `Polishing step (${round+1}/2)`, Math.exp)).x; }
-  busy(); $("tcSt").value=+st.toFixed(4); $("tcDf").value=+d.toFixed(1);
-  acNoteSet(`refined step = ${st.toFixed(4)} Å (was ${st0}), Δf = ${d.toFixed(1)} Å${r1.edge?" (step at edge of ×0.6–1.6 search: press again)":r2.edge?" (Δf at edge of search: press again)":""}`);
+  if(!S.data) return; const st0=+$("tcSt").value||1, df=+$("tcDf").value||0;
+  if(!(df!==0 || (+$("acCs").value||0)!==0)) throw new Error("Refine step needs a non-zero Δf (or Cs): in focus, the bright-field images do not depend on the step. Set or refine Δf first.");
+  const r1=await maximise1D(st=>acbfScore(df, st), Math.log(0.6), Math.log(1.6), 11, 4, "Refining step (1/2)", u=>st0*Math.exp(u));
+  const r2=await maximise1D(st=>acbfScore(df, st), Math.log(r1.x*0.93), Math.log(r1.x*1.07), 5, 4, "Refining step (2/2)", Math.exp);
+  busy(); $("tcSt").value=+r2.x.toFixed(4);
+  acNoteSet(`refined step = ${r2.x.toFixed(4)} Å (was ${st0}) at Δf = ${df} Å${r1.edge?" (at edge of ×0.6–1.6 search: press again)":""}`);
   update(true,false);
 }
 $("acRefSt").addEventListener("click",()=>refineStep().catch(e=>{ busy(); showError(e); }));
