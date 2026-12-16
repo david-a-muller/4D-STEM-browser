@@ -74,6 +74,24 @@ ACBF here uses the weak-phase-object approximation and corrects only defocus and
 | EMPAD `.raw` | 128×130 float32 frames, with the two metadata rows dropped. The scan size is read from file names like `scan_x256_y256.raw`. Other raw binary layouts can be set up by hand. |
 | NumPy `.npy` | 3D or 4D, C-ordered arrays. |
 
+### File size
+
+The whole dataset is held in the browser's memory, so the limit depends on the format, the browser and the free memory:
+
+| Format | Memory needed while loading | Hard limit |
+|---|---|---|
+| NumPy `.npy`, EMPAD / raw binary | about 1× the file size | none beyond the browser's single-block limit |
+| TIFF stacks | about 2× | as above |
+| MATLAB `.mat` (v5/v7) | about 3× | as above |
+| HDF5 / EMD / py4DSTEM, MATLAB v7.3 | about 3× | the dataset must be under about 3.5 GB: the HDF5 reader is a 32-bit WebAssembly build, which can address at most 4 GB |
+
+- **Browser limits:** Chrome and Edge allow single blocks of tens of GB, so there the free RAM is what limits you. Firefox caps a single block at 8 GB. Safari is more restrictive.
+- **On loading:**
+  - Before reading, the app checks that it can allocate the data and refuses files over the HDF5 limit.
+  - It asks before loading anything that needs more than 2 GB.
+  - If the browser runs out of memory part-way, it says so instead of failing silently.
+- **What fits:** for comfortable work, especially with tcBF, ACBF and ptychography, keep files to a few GB. A 256×256 scan of 128×128 float32 patterns is 4 GB, so save it as `.npy` or EMPAD `.raw` (not HDF5), or bin it first, e.g. `dc.bin_Q(2)` in py4DSTEM.
+
 Because data is held in browser memory, files up to roughly 1–2 GB are practical.
 
 ## Demo data sets
