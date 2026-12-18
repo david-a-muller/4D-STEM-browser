@@ -694,7 +694,7 @@ window.addEventListener("drop",e=>{ e.preventDefault(); dragN=0; $("drop").style
 // Peak memory while loading, as a multiple of the file size (copies made by each loader):
 const LOAD_COPIES={hdf5:3, mat:3, tiff:2, npy:1, raw:1};
 const GiB=2**30, WASM_MAX=3.5*GiB, WARN_AT=2*GiB;
-const gb=b=>(b/GiB).toFixed(b<10*GiB?2:1)+" GB";
+const gb=b=> b<0.1*GiB ? (b/1048576).toFixed(0)+" MB" : (b/GiB).toFixed(b<10*GiB?2:1)+" GB";
 class TooLargeError extends Error{ constructor(msg){ super(msg); this.name="TooLargeError"; } }
 // a RangeError from an allocation, or WebAssembly running out of memory inside h5wasm
 const isOOM=e=>{ const m=String(e&&e.message||e); return (e instanceof RangeError && /alloc|array buffer length|typed array length|Invalid array length/i.test(m))
@@ -1389,7 +1389,8 @@ $("acRef").addEventListener("click",()=>refineACBF().catch(e=>{ busy(); showErro
 
 // ---------------------------------------------------------------- single-slice iterative ptychography (ePIE-style, mixed-state probe)
 // Exit wave ψ_m = P_m(r − r_j)·O(r); |FFT|² summed over probe modes m is matched to the measured pattern.
-// Serial updates in random order: O += β_O Σ_m P_m*·Δψ_m / max Σ|P_m|²,  P_m += β_P O*·Δψ_m / max|O|².
+// Mini-batch least squares (see the parallel engine below): O += β_O Σ P_m*·Δψ_m / (Σ_m|P_m|² + δ) per batch,
+// P_m += β_P Σ O*·Δψ_m / (Σ|O|² + δ) once per sweep, with δ = 1e-3 × the maximum of the denominator.
 // Sub-pixel scan positions: each probe mode is shifted by its fractional offset with a Fourier phase ramp.
 const PT={st:null, running:false};
 function ptLog(t){ $("ptInfo").textContent=t; }
@@ -2185,13 +2186,23 @@ function buildDatasetH5(){
 }
 async function saveDatasetH5(){
   if(!S.data) return;
-  const {calK, calR}=dsMetadata(), n=S.ny*S.nx*S.ky*S.kx, MB=(S.data.BYTES_PER_ELEMENT*n/1048576).toFixed(0);
+  const {calK, calR}=dsMetadata(), n=S.ny*S.nx*S.ky*S.kx, nbytes=S.data.BYTES_PER_ELEMENT*n, MB=(nbytes/1048576).toFixed(0);
+  // The writer passes the data to a Blob, which the browser copies (to memory or temporary disk), so saving needs about
+  // one more copy of the dataset, and some browsers cap a single Blob (Safari and mobile browsers well below Chrome).
+  const bigWarn= nbytes>WARN_AT? `<div class="hint err">This is ${gb(nbytes)}. Saving makes one more copy of it, so the browser needs about ${gb(nbytes)} of free memory or temporary disk space, and some browsers (Safari, mobile) cannot save a file this large. If saving fails, bin or crop the scan first, e.g. <code>dc.bin_R(2)</code> in py4DSTEM, or save from py4DSTEM directly.</div>` : "";
   modal(`<h3>Save dataset as HDF5 (py4DSTEM format)</h3>
     <div class="hint">Saves the full ${S.ny} × ${S.nx} × ${S.ky} × ${S.kx} dataset (${S.data.constructor.name.replace("Array","")}, ${MB} MB) in the EMD 1.0 / emdfile layout written by <code>py4DSTEM.save()</code>, so it opens directly in py4D-browser and <code>py4DSTEM.read()</code>, with its calibration: scan step (R pixel size), detector pixel size (Q, in Å⁻¹), rotation, flip, BF-disk origin and aperture α. Beam energy, Δf, Cs and the rest of the Optics row are stored as extra metadata and restored when you open the file here.</div>
+    ${bigWarn}
     ${!calK||!calR?`<div class="hint err">${[!calK&&"Detector calibration (Aperture α or mrad/px)", !calR&&"scan step"].filter(Boolean).join(" and ")} not set; ${!calK&&!calR?"those axes":"that axis"} will be in pixels.</div>`:""}
     <div class="hint">Python: <code>dc = py4DSTEM.read(f)</code>, or with h5py <code>f["datacube_root/datacube/data"][()]</code>.</div>
     <div class="actions"><button onclick="closeModal()">Cancel</button><button class="primary" id="h5Go">Save .h5</button></div>`);
-  $("h5Go").onclick=async()=>{ closeModal(); try{ busy("Writing HDF5…"); await tick(); const blob=buildDatasetH5(); busy(); await deliver(blob, `${stem()}_4dstem.h5`); }catch(e){ busy(); showError(e); } };
+  $("h5Go").onclick=async()=>{ closeModal(); try{
+    if(!canAllocate(nbytes)) throw new TooLargeError(`This browser could not set aside ${gb(nbytes)} for a copy of the dataset to write the file.`);
+    busy("Writing HDF5…"); await tick(); const blob=buildDatasetH5(); busy(); await deliver(blob, `${stem()}_4dstem.h5`);
+  }catch(e){ busy();
+    if(e instanceof TooLargeError || isOOM(e) || (e&&/quota|blob/i.test(String(e.name)+" "+String(e.message))))
+      modal(`<h3 class="err">Dataset too large to save in the browser</h3><div class="hint">${gb(nbytes)} could not be written here (${String(e&&e.message||e).replace(/</g,"&lt;").slice(0,160)}). Bin or crop the scan first, e.g. <code>dc.bin_R(2)</code> in py4DSTEM, close other tabs, or try Chrome or Edge, which handle the largest files.</div><div class="actions"><button onclick="closeModal()">OK</button></div>`);
+    else showError(e); } };
 }
 $("saveH5Btn").addEventListener("click",saveDatasetH5);
 

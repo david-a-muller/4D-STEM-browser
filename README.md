@@ -90,9 +90,11 @@ The whole dataset is held in the browser's memory, so the limit depends on the f
   - Before reading, the app checks that it can allocate the data and refuses files over the HDF5 limit.
   - It asks before loading anything that needs more than 2 GB.
   - If the browser runs out of memory part-way, it says so instead of failing silently.
+- **On saving (HDF5):** the writer hands the data to a Blob, so the browser makes about one more copy of the dataset, in memory or in temporary disk space.
+  - Above 2 GB the save dialog warns about this, and before writing the app checks that it can allocate a block of that size.
+  - If saving fails, the app says so. Safari and mobile browsers cap a single file well below Chrome and Edge, so for very large datasets bin or crop the scan first, or save from py4DSTEM.
+  - The HDF5 write limit is the browser's, not the 3.5 GB read limit above: the writer does not use the WebAssembly library.
 - **What fits:** for comfortable work, especially with tcBF, ACBF and ptychography, keep files to a few GB. A 256×256 scan of 128×128 float32 patterns is 4 GB, so save it as `.npy` or EMPAD `.raw` (not HDF5), or bin it first, e.g. `dc.bin_Q(2)` in py4DSTEM.
-
-Because data is held in browser memory, files up to roughly 1–2 GB are practical.
 
 ## Demo data sets
 
